@@ -418,6 +418,17 @@ class Schema {
         return name_ids_.at(field_name);
     }
 
+    // Bind the node-local resource map before publishing this schema.
+    void
+    SetTextAnalyzerBindings(const char* bindings) {
+        analyzer_extra_info_ = bindings;
+    }
+
+    const std::string&
+    get_analyzer_extra_info() const {
+        return analyzer_extra_info_;
+    }
+
     const std::unordered_map<FieldId, FieldMeta>&
     get_fields() const {
         return fields_;
@@ -806,6 +817,7 @@ class Schema {
     bool has_encryption_zone_ = false;
 
     mutable ArrowSchemaPtr loon_arrow_lob_schema_cache_;
+    std::string analyzer_extra_info_;
 };
 
 using SchemaPtr = std::shared_ptr<Schema>;

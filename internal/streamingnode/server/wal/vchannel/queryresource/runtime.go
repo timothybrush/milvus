@@ -4,10 +4,12 @@ import (
 	"context"
 	"sync"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/growingruntime"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
@@ -21,9 +23,11 @@ type QueryRuntime struct {
 	cond      *sync.Cond
 	state     queryRuntimeState
 	modules   []QueryRuntimeModule
+	growing   *growingruntime.Runtime
 
 	pending      []walview.VChannelResourceEvent
 	pendingLimit int
+	resume       *eventBatch
 
 	dispatcher      *Dispatcher
 	drainScheduled  bool
@@ -77,6 +81,12 @@ func newQueryRuntime(dispatcher *Dispatcher, modules ...QueryRuntimeModule) *Que
 		pendingLimit: defaultLiveEventBufferSize,
 		modules:      append([]QueryRuntimeModule(nil), modules...),
 	}
+	for _, module := range runtime.modules {
+		if growing, ok := module.(*growingruntime.Runtime); ok {
+			runtime.growing = growing
+			break
+		}
+	}
 	runtime.cond = sync.NewCond(&runtime.mu)
 	return runtime
 }
@@ -87,6 +97,10 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 	if r == nil {
 		return nil
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(r.ctx, cancel)
+	defer stop()
 	view.RuntimeContext = r.ctx
 	r.indexVersion = view.LoadInfoVersion
 	r.partitionScopes = map[uint64][]int64{view.LoadInfoVersion: append([]int64{}, view.PartitionIDs...)}
@@ -116,8 +130,16 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 			return err
 		}
 	}
-	initial := r.takeInitialBatch()
-	if err := r.applyBatch(ctx, initial); err != nil {
+	// Bootstrap has its own worker. Prepare remote files between batches
+	// without holding applyMu, so Advance and Close can still make progress.
+	pending, err := r.applyBatch(ctx, r.takeDrainBatch())
+	for pending.change != nil {
+		if err := pending.change.Prepare(ctx); err != nil {
+			return err
+		}
+		pending, err = r.applyBatch(ctx, pending)
+	}
+	if err != nil {
 		return err
 	}
 	// Serialize the initial watermark with Advance and module event application.
@@ -369,6 +391,10 @@ func (r *QueryRuntime) stop() []*viewResources {
 		close(r.closed)
 		r.cancel()
 		r.pending = nil
+		if r.resume != nil {
+			defer r.resume.change.Close()
+			r.resume = nil
+		}
 		r.drainScheduled = false
 		r.cond.Broadcast()
 	}
@@ -414,15 +440,6 @@ func (r *QueryRuntime) Close() {
 	})
 }
 
-func (r *QueryRuntime) takeInitialBatch() []walview.VChannelResourceEvent {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	batch := r.pending
-	r.pending = nil
-	r.cond.Broadcast()
-	return batch
-}
-
 func (r *QueryRuntime) markDrainScheduledLocked() bool {
 	if r.state != queryRuntimeReady || len(r.pending) == 0 || r.drainScheduled {
 		return false
@@ -438,55 +455,111 @@ func (r *QueryRuntime) submitDrain() {
 	r.drainReady()
 }
 
+// If the first event is waiting on a dictionary, keep its schema change and
+// the rest of the batch together, ahead of new arrivals in the pending queue.
+type eventBatch struct {
+	events []walview.VChannelResourceEvent
+	change *growingruntime.WriteSchemaChange
+}
+
 func (r *QueryRuntime) drainReady() {
 	for {
-		batch, ok := r.takeDrainBatch()
-		if !ok {
+		batch := r.takeDrainBatch()
+		if len(batch.events) == 0 {
 			return
 		}
-		// Ready resources may already be visible to queries. Keep live application
-		// independent of preparation cancellation, and fail critically on error:
-		// an event may have partially mutated multiple modules.
-		if err := r.applyBatch(context.Background(), batch); err != nil {
+		pending, err := r.applyBatch(context.Background(), batch)
+		if pending.change != nil {
+			go r.loadTextAlter(pending)
+			return
+		}
+		if err != nil {
 			panic(merr.Wrap(err, "failed to apply live event to ready query runtime"))
 		}
 	}
 }
 
-func (r *QueryRuntime) takeDrainBatch() ([]walview.VChannelResourceEvent, bool) {
+func (r *QueryRuntime) takeDrainBatch() eventBatch {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.resume != nil {
+		batch := r.resume
+		r.resume = nil
+		return *batch
+	}
 	if r.state == queryRuntimeClosed || len(r.pending) == 0 {
 		r.drainScheduled = false
 		r.cond.Broadcast()
-		return nil, false
+		return eventBatch{}
 	}
-	batch := r.pending
+	batch := eventBatch{events: r.pending}
 	r.pending = nil
 	r.cond.Broadcast()
-	return batch, true
+	return batch
 }
 
-func (r *QueryRuntime) applyBatch(ctx context.Context, batch []walview.VChannelResourceEvent) error {
+func (r *QueryRuntime) applyBatch(ctx context.Context, batch eventBatch) (eventBatch, error) {
+	if batch.change != nil {
+		defer batch.change.Close()
+	}
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
-	r.mu.Lock()
-	modules := append([]QueryRuntimeModule(nil), r.modules...)
-	r.mu.Unlock()
-	for _, event := range batch {
+	if r.ctx.Err() != nil {
+		return eventBatch{}, nil
+	}
+	for i, event := range batch.events {
 		if event.Barrier != nil {
 			event.Barrier()
 			continue
 		}
-		for _, module := range modules {
-			if module != nil {
-				if err := module.ApplyLiveEvent(ctx, event); err != nil {
-					return err
-				}
+		if r.growing != nil && batch.change == nil {
+			batch.change = r.growing.PendingSchemaChange(event.Message)
+			if batch.change != nil && batch.change.NeedsFiles() {
+				batch.events = batch.events[i:]
+				return batch, nil
 			}
 		}
+		for _, module := range r.modules {
+			if module == nil {
+				continue
+			}
+			var err error
+			if r.growing != nil && module == r.growing {
+				err = r.growing.ApplyPreparedEvent(ctx, event, batch.change)
+			} else {
+				err = module.ApplyLiveEvent(ctx, event)
+			}
+			if err != nil {
+				return eventBatch{}, err
+			}
+		}
+		batch.change = nil
 	}
-	return nil
+	return eventBatch{}, nil
+}
+
+// No module has applied this ALTER yet. Wait for missing files outside the
+// dispatcher, then return to it for ordered event application.
+func (r *QueryRuntime) loadTextAlter(pending eventBatch) {
+	err := retry.Handle(r.ctx, func() (bool, error) {
+		if err := pending.change.Prepare(r.ctx); err != nil {
+			msg := pending.events[0].Message
+			return true, merr.Wrapf(err, "prepare write schema for %s at timetick %d", msg.VChannel(), msg.TimeTick())
+		}
+		return false, nil
+	}, retry.AttemptAlways())
+	if err != nil {
+		return // runtime stopped
+	}
+	r.mu.Lock()
+	if r.state == queryRuntimeClosed {
+		r.mu.Unlock()
+		pending.change.Close()
+		return
+	}
+	r.resume = &pending
+	r.mu.Unlock()
+	r.submitDrain()
 }
 
 // CheckWriteSchemaVersion checks WAL application after the event barrier.
